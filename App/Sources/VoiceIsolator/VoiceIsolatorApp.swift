@@ -146,7 +146,7 @@ struct MenuView: View {
                 Toggle("Only my voice", isOn: $c.onlyMyVoice)
                     .disabled(!c.isEnabled || !c.hasVoiceSample)
                 if c.isEnabled && c.voicePaused && c.onlyMyVoice {
-                    Text("Paused: your Mac is too busy. Toggle to retry.")
+                    Text("Paused: your Mac is too busy. Retrying automatically.")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 } else {

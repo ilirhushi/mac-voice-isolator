@@ -62,10 +62,22 @@ final class Processor {
     /// is not taken for a slow Mac. Its stale backlog is dropped instead.
     static let voiceSpeedWindowChunks = 12
 
-    /// Most the noise model may cut, in dB below the raw mic. Uncapped, it
-    /// ducks speech by 45-60 dB while it overlaps impulsive noise (table hits),
-    /// which sounds like the voice dropping out. The cap mixes back the raw
-    /// signal at 10^(-limit/20), so noise alone is also only reduced this much.
+    /// After a speed fallback, "Only my voice" tries again by itself after
+    /// this long, doubling (up to `fallbackRetryMaxSeconds`) each time it falls
+    /// back again, so a busy spell does not switch it off for the whole call.
+    /// Each retry on a Mac that really can't run it costs about a second of
+    /// late audio before it falls back again: 30, 60, 120 s waits, then at
+    /// most one such glitch per 5 minutes of call. The wait resets once the
+    /// model has run fine for `fallbackRetryResetSeconds`.
+    static let fallbackRetrySeconds = 30.0
+    static let fallbackRetryMaxSeconds = 300.0
+    static let fallbackRetryResetSeconds = 120.0
+
+    /// Most the noise model may cut while the user talks, in dB below the raw
+    /// mic. Uncapped, it ducks speech by 45-60 dB while it overlaps impulsive
+    /// noise (table hits), which sounds like the voice dropping out. The cap
+    /// mixes back the raw signal at 10^(-limit/20), gated to speech (see
+    /// `DelayedDryMix`): noise in pauses and on its own is still removed fully.
     static let noiseAttenuationLimitDB: Float = 20
     static var noiseDryGain: Float { powf(10, -noiseAttenuationLimitDB / 20) }
 
@@ -103,6 +115,8 @@ final class Processor {
     /// a fallback or a failed load, even if the voice thread missed the off.
     private var voiceRetryVersion = 0
     private var extraVoiceDelay: TimeInterval = 0
+    private var voiceSampleKey: Int?
+    private var fallbackRetrySeconds = Processor.fallbackRetrySeconds
     /// Voice model built off the voice thread: (sample version, model or nil).
     private var preparedVoice: (version: Int, engine: VoiceEngine?)?
     private var running = false
@@ -150,8 +164,10 @@ final class Processor {
     }
 
     func update(voiceSample: [Float]?) {
+        let key = voiceSample.map(VoiceEngineCache.key(for:))
         lock.lock()
         self.voiceSample = voiceSample
+        voiceSampleKey = key
         voiceSampleVersion += 1
         voiceRetryVersion += 1  // a new sample is a fresh try: clear a speed fallback
         lock.unlock()
@@ -162,6 +178,13 @@ final class Processor {
     func setExtraVoiceDelayForTesting(_ seconds: TimeInterval) {
         lock.lock()
         extraVoiceDelay = seconds
+        lock.unlock()
+    }
+
+    /// Tests only: the first wait before an automatic retry after a fallback.
+    func setFallbackRetryForTesting(_ seconds: TimeInterval) {
+        lock.lock()
+        fallbackRetrySeconds = seconds
         lock.unlock()
     }
 
@@ -239,7 +262,8 @@ final class Processor {
         let inResampler: StreamResampler? =
             inputRate == Double(Self.rate) ? nil : StreamResampler(from: inputRate, to: Double(Self.rate))
         var noise: StreamingDenoiser?
-        var dryMix = DelayedDryMix(gain: Self.noiseDryGain, delay: StreamingDenoiser.noiseModelDelaySamples)
+        var dryMix = DelayedDryMix(gain: Self.noiseDryGain, delay: StreamingDenoiser.noiseModelDelaySamples,
+                                   speechGated: true)
         var opts = ProcessingOptions()
         var seenOptions = -1
 
@@ -300,13 +324,10 @@ final class Processor {
                 let started = DispatchTime.now().uptimeNanoseconds
                 if opts.enabled, opts.removeNoise, let noise {
                     dryMix.push(out)
-                    out = noise.process(out, sampleRate: Self.rate)
-                    // Enrollment records the clean model output, without the floor.
-                    feedCapture(out)
-                    out = dryMix.mix(out)
-                } else {
-                    feedCapture(out)
+                    out = dryMix.mix(noise.process(out, sampleRate: Self.rate))
                 }
+                // Enrollment records exactly what the voice model will hear.
+                feedCapture(out)
                 if !out.isEmpty {
                     _ = out.withUnsafeBufferPointer { vi_ring_write(voiceRing, $0.baseAddress, $0.count) }
                     voiceWakeup.signal()
@@ -342,25 +363,11 @@ final class Processor {
         }
     }
 
-    /// Loads VoxLock for one voice sample. Slow (model load, enrollment and
-    /// warm-up), so it runs on a background queue while the voice thread keeps
-    /// passing audio through.
-    private func prepareVoice(sample: [Float], version: Int) {
-        let models = self.models
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            var engine: VoiceEngine?
-            if let m = models,
-               let d = StreamingDenoiser.voiceIsolator(
-                   enrollModel: m.voxEnroll, chunkModel: m.voxChunk, threads: Self.voiceModelThreads()),
-               d.setVoiceSample(sample, sampleRate: Self.rate),
-               let up = StreamResampler(from: Double(d.modelSampleRate), to: Double(Self.rate)) {
-                // The first calls after loading are several times slower than
-                // the rest (up to ~450 ms measured): get them out of the way.
-                let silence = [Float](repeating: 0, count: Self.minVoiceChunkMs * Self.rate / 1000)
-                for _ in 0..<4 { _ = d.process(silence, sampleRate: Self.rate) }
-                engine = VoiceEngine(model: d, upsampler: up)
-                engine?.reset()
-            }
+    /// Gets VoxLock for one voice sample from the shared cache, loading it
+    /// there if needed (slow: model load, enrollment and warm-up, on a
+    /// background queue) while the voice thread keeps passing audio through.
+    private func prepareVoice(sample: [Float], key: Int, version: Int) {
+        VoiceEngineCache.shared.load(key: key, sample: sample, models: models) { [weak self] engine in
             guard let self else { return }
             self.lock.lock()
             // Never let an older sample's result replace a newer one.
@@ -371,6 +378,24 @@ final class Processor {
         }
     }
 
+    /// Loads one VoxLock engine for a voice sample (slow; call off the audio
+    /// threads). Nil when the model can't be loaded or the sample is refused.
+    static func loadVoiceEngine(sample: [Float], models: ModelFiles?) -> VoiceEngine? {
+        guard let m = models,
+              let d = StreamingDenoiser.voiceIsolator(
+                  enrollModel: m.voxEnroll, chunkModel: m.voxChunk, threads: voiceModelThreads()),
+              d.setVoiceSample(sample, sampleRate: rate),
+              let up = StreamResampler(from: Double(d.modelSampleRate), to: Double(rate))
+        else { return nil }
+        // The first calls after loading are several times slower than the
+        // rest (up to ~450 ms measured): get them out of the way.
+        let silence = [Float](repeating: 0, count: minVoiceChunkMs * rate / 1000)
+        for _ in 0..<4 { _ = d.process(silence, sampleRate: rate) }
+        let engine = VoiceEngine(model: d, upsampler: up)
+        engine.reset()
+        return engine
+    }
+
     private func runVoiceStage() {
         defer { done.signal() }
 
@@ -379,6 +404,9 @@ final class Processor {
         var requestedVersion = -1   // version being prepared or already failed
         var failedVersion = -1      // version whose model could not be loaded
         var fallback = false
+        var retryAt = DispatchTime.distantFuture   // automatic retry after a fallback
+        var retryDoublings = 0                       // fallbacks since the wait reset
+        var activeSince: DispatchTime?
         var seenRetry = -1
         var pacedChunk = -1
         var wasActive = false
@@ -396,9 +424,11 @@ final class Processor {
             let keepGoing = running
             let opts = options
             let vs = voiceSample
+            let vkey = voiceSampleKey
             let vv = voiceSampleVersion
             let retry = voiceRetryVersion
             let extraDelay = extraVoiceDelay
+            let firstRetryWait = fallbackRetrySeconds
             let prepared = preparedVoice
             if prepared != nil { preparedVoice = nil }
             lock.unlock()
@@ -406,12 +436,14 @@ final class Processor {
 
             let wanted = opts.enabled && opts.onlyMyVoice && vs != nil
 
+            let now = DispatchTime.now()
             if retry != seenRetry {
                 seenRetry = retry
                 fallback = false
+                retryDoublings = 0
                 if failedVersion == requestedVersion { requestedVersion = -1 }  // retry a failed load
             }
-            if let prepared, prepared.version == vv {
+            if let prepared, prepared.version == vv, !(prepared.engine != nil && prepared.engine === engine) {
                 if let e = prepared.engine {
                     engine = e
                     engineVersion = prepared.version
@@ -423,9 +455,19 @@ final class Processor {
                 voiceError = prepared.engine == nil ? "Voice model could not be loaded." : nil
                 lock.unlock()
             }
-            if wanted, vv != engineVersion, vv != requestedVersion, let vs {
+            if wanted, vv != engineVersion, let vkey,
+               let cached = VoiceEngineCache.shared.cached(key: vkey) {
+                // Already loaded (an earlier call, or preloaded at launch):
+                // start in voice mode right away, before any audio is written.
+                engine = cached
+                engineVersion = vv
+                wasActive = false
+                lock.lock()
+                voiceError = nil
+                lock.unlock()
+            } else if wanted, vv != engineVersion, vv != requestedVersion, let vs, let vkey {
                 requestedVersion = vv
-                prepareVoice(sample: vs, version: vv)
+                prepareVoice(sample: vs, key: vkey, version: vv)
             }
             if vs == nil {
                 // Voice sample deleted: the old voice must not be kept.
@@ -435,7 +477,19 @@ final class Processor {
 
             // Until the model for the current sample is ready, an older one
             // (previous sample) keeps running, else audio passes through.
+            if fallback && now >= retryAt {
+                fallback = false   // try again; the speed check decides afresh
+            }
             let voiceActive = wanted && engine != nil && !fallback
+            if voiceActive {
+                if activeSince == nil { activeSince = now }
+                if let since = activeSince,
+                   Double(now.uptimeNanoseconds - since.uptimeNanoseconds) / 1e9 > Self.fallbackRetryResetSeconds {
+                    retryDoublings = 0
+                }
+            } else {
+                activeSince = nil
+            }
             if voiceActive && !wasActive {
                 engine?.reset()
                 recentWork.removeAll()
@@ -502,6 +556,9 @@ final class Processor {
                     // Can't keep up: pause the voice model and send what is
                     // queued straight through so the call stays live.
                     fallback = true
+                    let wait = min(firstRetryWait * pow(2, Double(retryDoublings)), Self.fallbackRetryMaxSeconds)
+                    retryAt = .now() + wait
+                    retryDoublings = min(retryDoublings + 1, 16)
                     lock.lock()
                     voiceFallback = true
                     lock.unlock()
@@ -591,5 +648,79 @@ final class Processor {
                 finished.1(finished.0)
             }
         }
+    }
+}
+
+/// Loaded VoxLock engines, shared by every `Processor` (there is a new one for
+/// each call). Loading takes seconds and competes with the live audio, so it
+/// happens once per voice sample, in-flight loads for the same sample are
+/// shared, and the app preloads at launch so calls start in voice mode.
+/// Keeps only the newest sample's engine. An engine is used by one voice
+/// thread at a time: a Processor's threads have stopped before the next starts.
+final class VoiceEngineCache {
+    static let shared = VoiceEngineCache()
+
+    private let lock = NSLock()
+    private var current: (key: Int, engine: Processor.VoiceEngine)?
+    private var waiting: [Int: [(Processor.VoiceEngine?) -> Void]] = [:]
+    /// The sample asked for last: only its engine may be cached, so an older
+    /// load finishing late can't replace it, and a deleted one is never kept.
+    private var newestKey: Int?
+
+    static func key(for sample: [Float]) -> Int {
+        var h = Hasher()
+        h.combine(sample.count)
+        sample.withUnsafeBytes { h.combine(bytes: $0) }
+        return h.finalize()
+    }
+
+    func cached(key: Int) -> Processor.VoiceEngine? {
+        lock.lock()
+        defer { lock.unlock() }
+        return current?.key == key ? current?.engine : nil
+    }
+
+    /// Calls `completion` (on a background queue) with the engine for `key`,
+    /// loading it unless it is cached or already loading. Nil if it failed.
+    func load(key: Int, sample: [Float], models: ModelFiles?,
+              completion: @escaping (Processor.VoiceEngine?) -> Void) {
+        lock.lock()
+        newestKey = key
+        if let current, current.key == key {
+            let engine = current.engine
+            lock.unlock()
+            DispatchQueue.global(qos: .userInteractive).async { completion(engine) }
+            return
+        }
+        if waiting[key] != nil {
+            waiting[key]?.append(completion)
+            lock.unlock()
+            return
+        }
+        waiting[key] = [completion]
+        lock.unlock()
+
+        DispatchQueue.global(qos: .userInteractive).async { [self] in
+            let engine = Processor.loadVoiceEngine(sample: sample, models: models)
+            lock.lock()
+            if let engine, key == newestKey { current = (key, engine) }
+            let callbacks = waiting.removeValue(forKey: key) ?? []
+            lock.unlock()
+            callbacks.forEach { $0(engine) }
+        }
+    }
+
+    /// Drops the cached engine (the voice sample was deleted) and keeps any
+    /// load still running from caching its result.
+    func clear() {
+        lock.lock()
+        current = nil
+        newestKey = nil
+        lock.unlock()
+    }
+
+    /// Starts loading so the next call can begin in voice mode.
+    func preload(sample: [Float], models: ModelFiles?) {
+        load(key: Self.key(for: sample), sample: sample, models: models) { _ in }
     }
 }

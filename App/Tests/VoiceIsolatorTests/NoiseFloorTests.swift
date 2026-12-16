@@ -31,16 +31,58 @@ final class NoiseFloorTests: XCTestCase {
         }
     }
 
-    /// Noise on its own comes out at the cap, not removed outright.
-    func testNoiseAloneIsCappedNotRemoved() throws {
-        var g = SystemRandomNumberGenerator()
-        let noise = (0..<Self.rate * 4).map { _ in Float.random(in: -0.05...0.05, using: &g) }
+    /// Ungated, the floor caps the cut at exactly the limit.
+    func testUngatedFloorCapsAtTheLimit() throws {
+        let noise = Self.whiteNoise(seconds: 4)
         let d = try XCTUnwrap(StreamingDenoiser.noiseSuppressor(model: model))
         var mix = DelayedDryMix(gain: Processor.noiseDryGain, delay: StreamingDenoiser.noiseModelDelaySamples)
         let out = Self.run(noise, chunk: 1920) { mix.push($0); return mix.mix(d.process($0, sampleRate: Self.rate)) }
         let drop = Self.db(Array(out[Self.rate...])) - Self.db(Array(noise[Self.rate...]))
-        print("noise alone: \(drop) dB")
+        print("ungated, noise alone: \(drop) dB")
         XCTAssertEqual(drop, -Processor.noiseAttenuationLimitDB, accuracy: 1.5)
+    }
+
+    /// Gated, noise with nobody talking is removed as fully as without a floor.
+    func testNoiseAloneIsRemoved() throws {
+        let noise = Self.whiteNoise(seconds: 4)
+        let d = try XCTUnwrap(StreamingDenoiser.noiseSuppressor(model: model))
+        var mix = DelayedDryMix(gain: Processor.noiseDryGain, delay: StreamingDenoiser.noiseModelDelaySamples,
+                                speechGated: true)
+        let out = Self.run(noise, chunk: 1920) { mix.push($0); return mix.mix(d.process($0, sampleRate: Self.rate)) }
+        let drop = Self.db(Array(out[Self.rate...])) - Self.db(Array(noise[Self.rate...]))
+        print("gated, noise alone: \(drop) dB")
+        XCTAssertLessThan(drop, -35, "noise alone leaks through the floor")
+    }
+
+    /// The speech gate, with a stand-in for the model: it passes the "voice"
+    /// (output = input), ducks it to nothing for 200 ms (a knock), passes it
+    /// again, then stops passing anything while the input goes on (noise only).
+    /// Measured on real recordings, the model ducks talking-over-knocks like
+    /// this in short bursts; synthetic speech plus knocks does not reproduce it.
+    func testGateHoldsFloorThroughDucksAndClosesForNoise() {
+        let delay = 480
+        let rate = Self.rate
+        let dry = (0..<rate * 3).map { 0.3 * sinf(2 * .pi * 300 * Float($0) / Float(rate)) }
+        func wet(_ k: Int) -> Float {      // model output for output sample k
+            let t = Double(k) / Double(rate)
+            if (1.0..<1.2).contains(t) || t >= 1.8 { return 0 }   // knock, then noise only
+            return k >= delay ? dry[k - delay] : 0
+        }
+        var mix = DelayedDryMix(gain: Processor.noiseDryGain, delay: delay, speechGated: true)
+        var out: [Float] = []
+        for c in stride(from: 0, to: dry.count, by: 960) {
+            let chunk = Array(dry[c..<min(c + 960, dry.count)])
+            mix.push(chunk)
+            out += mix.mix((c..<c + chunk.count).map(wet))
+        }
+        func level(_ from: Double, _ to: Double) -> Float {
+            Self.db(Array(out[Int(from * Double(rate))..<Int(to * Double(rate))]))
+        }
+        let voice = Self.db(dry)
+        print("voice \(voice) dB, knock \(level(1.02, 1.18)) dB, noise only \(level(2.6, 3.0)) dB")
+        XCTAssertEqual(level(1.02, 1.18), voice - Processor.noiseAttenuationLimitDB, accuracy: 1.5,
+                       "floor did not hold the voice through the knock")
+        XCTAssertLessThan(level(2.6, 3.0), voice - 60, "gate did not close for noise alone")
     }
 
     /// Clean speech keeps its level, and the dry signal adds to it coherently:
@@ -49,12 +91,18 @@ final class NoiseFloorTests: XCTestCase {
     func testSpeechKeepsItsLevel() throws {
         let speech = Array(try RealtimeTests.fixture().prefix(Self.rate * 8))
         let d = try XCTUnwrap(StreamingDenoiser.noiseSuppressor(model: model))
-        var mix = DelayedDryMix(gain: Processor.noiseDryGain, delay: StreamingDenoiser.noiseModelDelaySamples)
+        var mix = DelayedDryMix(gain: Processor.noiseDryGain, delay: StreamingDenoiser.noiseModelDelaySamples,
+                                speechGated: true)
         let out = Self.run(speech, chunk: 1920) { mix.push($0); return mix.mix(d.process($0, sampleRate: Self.rate)) }
         let change = Self.db(Array(out[Self.rate...])) - Self.db(Array(speech[(Self.rate - 1920)..<(out.count - 1920)]))
         print("speech level change: \(change) dB")
         let coherent = 20 * log10f(1 + Processor.noiseDryGain)
         XCTAssertEqual(change, coherent, accuracy: 0.3, "dry mix not aligned with the model output")
+    }
+
+    static func whiteNoise(seconds: Int) -> [Float] {
+        var g = SystemRandomNumberGenerator()
+        return (0..<rate * seconds).map { _ in Float.random(in: -0.05...0.05, using: &g) }
     }
 
     static func run(_ input: [Float], chunk: Int, _ f: ([Float]) -> [Float]) -> [Float] {
@@ -80,14 +128,14 @@ final class NoiseFloorTests: XCTestCase {
     }
 }
 
-/// The same cap, end to end through the real processing chain.
+/// Noise alone, end to end through the real processing chain: removed.
 final class NoiseFloorChainTests: XCTestCase {
-    func testNoiseAloneIsCappedThroughProcessor() throws {
+    func testNoiseAloneIsRemovedThroughProcessor() throws {
         try check(inputRate: RealtimeTests.rate)
     }
 
     /// AirPods in call mode deliver 24 kHz, resampled to 48 kHz before the model.
-    func testNoiseAloneIsCappedThroughProcessorAt24kHz() throws {
+    func testNoiseAloneIsRemovedThroughProcessorAt24kHz() throws {
         try check(inputRate: 24000)
     }
 
@@ -107,6 +155,6 @@ final class NoiseFloorChainTests: XCTestCase {
         let tail = Array(h.captured.suffix(RealtimeTests.rate * 3))
         let drop = NoiseFloorTests.db(tail) - NoiseFloorTests.db(noise)
         print("chain at \(inputRate) Hz, noise alone: \(drop) dB over \(tail.count) samples")
-        XCTAssertEqual(drop, -Processor.noiseAttenuationLimitDB, accuracy: 2)
+        XCTAssertLessThan(drop, -35, "noise alone leaks through the floor")
     }
 }

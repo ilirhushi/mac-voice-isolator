@@ -11,9 +11,9 @@ import SwiftUI
 @MainActor
 final class AppController: ObservableObject {
     // Settings (persisted).
-    @Published var isEnabled: Bool { didSet { save(); pushOptions() } }
+    @Published var isEnabled: Bool { didSet { save(); pushOptions(); preloadVoice() } }
     @Published var removeNoise: Bool { didSet { save(); pushOptions() } }
-    @Published var onlyMyVoice: Bool { didSet { save(); pushOptions() } }
+    @Published var onlyMyVoice: Bool { didSet { save(); pushOptions(); preloadVoice() } }
     @Published var chunkMs: Int { didSet { save(); pushOptions() } }
     @Published var outputGainDB: Double { didSet { save(); pushOptions() } }
     @Published var selectedInputUID: String { didSet { save(); restart() } }
@@ -95,6 +95,7 @@ final class AppController: ObservableObject {
         modelsFound = models != nil
         voiceSample = VoiceSampleStore.load()
         hasVoiceSample = voiceSample != nil
+        preloadVoice()
 
         watcher = AudioDeviceWatcher { [weak self] in
             Task { @MainActor in self?.devicesChanged() }
@@ -353,6 +354,7 @@ final class AppController: ObservableObject {
             hasVoiceSample = true
             pipeline.processor?.update(voiceSample: samples)
             onlyMyVoice = true
+            preloadVoice()
             enrollSucceeded = true
             enrollMessage = "Saved. \"Only my voice\" now uses this recording."
         } catch {
@@ -360,8 +362,16 @@ final class AppController: ObservableObject {
         }
     }
 
+    /// Loads the voice model ahead of the next call, so it starts in voice
+    /// mode from the first sample instead of switching (and gapping) mid-call.
+    private func preloadVoice() {
+        guard isEnabled, onlyMyVoice, let sample = voiceSample else { return }
+        VoiceEngineCache.shared.preload(sample: sample, models: models)
+    }
+
     func deleteVoiceSample() {
         VoiceSampleStore.delete()
+        VoiceEngineCache.shared.clear()
         voiceSample = nil
         hasVoiceSample = false
         onlyMyVoice = false

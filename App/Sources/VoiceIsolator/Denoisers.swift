@@ -91,15 +91,36 @@ final class StreamingDenoiser {
 /// `gain`, delayed to line up sample-exactly with what the model returns. Push
 /// exactly what is fed to the model and mix exactly what comes out. Aligned,
 /// this caps how far the model can pull anything down at 20*log10(gain) dB.
+///
+/// With `speechGated`, the floor is only there while the user is talking: it
+/// opens on frames where the model keeps a fair part of the input (speech,
+/// even under loud noise; noise alone it cuts by 30 dB and more), holds through `holdSeconds` of ducked frames (the
+/// model pushing the voice down under a knock), then fades out, so noise in
+/// pauses and noise on its own is removed completely, as without the floor.
 struct DelayedDryMix {
     let gain: Float
     let delay: Int
+    let speechGated: Bool
     private var dry: [Float]
     private var head = 0
 
-    init(gain: Float, delay: Int) {
+    // Speech gate.
+    static let frame = 480                      // 10 ms
+    static let holdSeconds = 0.5
+    // Speech: the model keeps at least -20 dB of the input. Noise alone it cuts
+    // by 30-60 dB; voice under loud steady noise, or ducked, sits in between.
+    static let speechRatio: Float = 0.01
+    static let minSpeechEnergy: Float = 1e-6    // per sample, -60 dBFS
+    private var gate: Float = 0
+    private var holdLeft = 0
+    private let hold = Int(holdSeconds * 48000)
+    private let attackStep: Float = 1 / (0.01 * 48000)   // open in 10 ms
+    private let releaseStep: Float = 1 / (0.2 * 48000)   // close in 200 ms
+
+    init(gain: Float, delay: Int, speechGated: Bool = false) {
         self.gain = gain
         self.delay = delay
+        self.speechGated = speechGated
         dry = [Float](repeating: 0, count: delay)
     }
 
@@ -110,7 +131,27 @@ struct DelayedDryMix {
     mutating func mix(_ wet: [Float]) -> [Float] {
         let n = min(wet.count, dry.count - head)
         var out = wet
-        for i in 0..<n { out[i] += gain * dry[head + i] }
+        var start = 0
+        while start < n {
+            let end = min(n, start + Self.frame)
+            if speechGated {
+                var ew: Float = 0, ed: Float = 0
+                for i in start..<end {
+                    ew += wet[i] * wet[i]
+                    let d = dry[head + i]
+                    ed += d * d
+                }
+                let speech = ew >= Self.speechRatio * ed && ew >= Self.minSpeechEnergy * Float(end - start)
+                holdLeft = speech ? hold : max(0, holdLeft - (end - start))
+            }
+            let target: Float = !speechGated || holdLeft > 0 ? 1 : 0
+            for i in start..<end {
+                if gate < target { gate = min(target, gate + attackStep) }
+                else if gate > target { gate = max(target, gate - releaseStep) }
+                out[i] += gain * gate * dry[head + i]
+            }
+            start = end
+        }
         head += n
         if head >= 48000 {
             dry.removeFirst(head)
@@ -122,6 +163,8 @@ struct DelayedDryMix {
     mutating func reset() {
         dry = [Float](repeating: 0, count: delay)
         head = 0
+        gate = 0
+        holdLeft = 0
     }
 }
 

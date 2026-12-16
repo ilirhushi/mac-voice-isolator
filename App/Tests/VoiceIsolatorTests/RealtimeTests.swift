@@ -126,6 +126,69 @@ final class RealtimeTests: XCTestCase {
         XCTAssertGreaterThan(after.voiceChunks, chunksBefore + 10, "voice model did not run again")
     }
 
+    /// With the voice model already loaded (preloaded at launch, or an earlier
+    /// call), every call starts in voice mode: no mid-call switch, no gap.
+    func testWarmEngineStartsEveryCallWithoutGap() throws {
+        try warmUp()
+
+        for call in 1...2 {
+            let h = Harness(models: models, voiceSample: voiceSample)
+            let r = h.run(input: speech, seconds: 8)
+            let stats = h.processor.currentStats()
+            h.stop()
+            print("warm call \(call): \(r), \(Self.describe(stats))")
+            let active = try XCTUnwrap(r.voiceActiveAt, "voice model never started")
+            XCTAssertLessThan(active, 0.2, "call \(call) did not start in voice mode")
+            XCTAssertEqual(r.underruns(from: 0), 0, "call \(call) cut out: \(r.underrunTimes)")
+        }
+    }
+
+    /// Two loads of one sample at once (a quick stop/start) share one engine.
+    func testConcurrentLoadsShareOneEngine() throws {
+        let sample = Array(voiceSample.reversed())   // a key no other test uses
+        let key = VoiceEngineCache.key(for: sample)
+        let done = DispatchGroup()
+        var got: [Processor.VoiceEngine?] = []
+        let lock = NSLock()
+        for _ in 0..<2 {
+            done.enter()
+            VoiceEngineCache.shared.load(key: key, sample: sample, models: models) { e in
+                lock.lock(); got.append(e); lock.unlock(); done.leave()
+            }
+        }
+        XCTAssertEqual(done.wait(timeout: .now() + 60), .success, "loads did not finish")
+        let a = try XCTUnwrap(got.first ?? nil), b = try XCTUnwrap(got.last ?? nil)
+        XCTAssertTrue(a === b, "the same sample was loaded twice")
+    }
+
+    /// A busy spell that ends: the fallback retries by itself, no toggling.
+    func testFallbackRetriesAutomatically() throws {
+        try warmUp()   // other tests replace the cached engine; don't time a cold load
+        let h = Harness(models: models, voiceSample: voiceSample)
+        h.processor.setFallbackRetryForTesting(2)
+        h.processor.setExtraVoiceDelayForTesting(0.12)
+        _ = h.run(input: speech, seconds: 8)
+        XCTAssertTrue(h.processor.currentStats().voiceFallback, "slow voice model was never paused")
+        h.processor.setExtraVoiceDelayForTesting(0)
+        let before = h.processor.currentStats().voiceChunks
+        let r = h.run(input: speech, seconds: 5)
+        let stats = h.processor.currentStats()
+        h.stop()
+        print("auto retry: \(r), \(Self.describe(stats))")
+        XCTAssertFalse(stats.voiceFallback, "did not retry by itself")
+        XCTAssertTrue(stats.voiceActive)
+        XCTAssertGreaterThan(stats.voiceChunks, before + 10, "voice model did not run again")
+    }
+
+    /// Loads the voice model for `voiceSample` into the shared cache and waits.
+    private func warmUp() throws {
+        let key = VoiceEngineCache.key(for: voiceSample)
+        VoiceEngineCache.shared.preload(sample: voiceSample, models: models)
+        let deadline = Date().addingTimeInterval(30)
+        while VoiceEngineCache.shared.cached(key: key) == nil, Date() < deadline { usleep(50_000) }
+        XCTAssertNotNil(VoiceEngineCache.shared.cached(key: key), "preload did not finish")
+    }
+
     static func describe(_ s: Processor.Stats) -> String {
         String(format: "load %.2f, fallback %@, active %@, voice chunks %d, worst call noise %.0f ms voice %.0f ms, voice threads %d",
                s.load, "\(s.voiceFallback)", "\(s.voiceActive)", s.voiceChunks,
