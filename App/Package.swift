@@ -41,5 +41,12 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
             ]
         ),
+        // Real-time tests of the processing chain. Need the models from
+        // scripts/fetch-deps.sh and take about a minute: cd App && swift test
+        .testTarget(
+            name: "VoiceIsolatorTests",
+            dependencies: ["VoiceIsolator", "CAudioIO"],
+            path: "Tests/VoiceIsolatorTests"
+        ),
     ]
 )

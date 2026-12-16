@@ -81,6 +81,14 @@ The power switch at the top turns processing off; the virtual mic then passes yo
 
 ## Limits
 
+- Noise removal turns background noise down by about 20 dB rather than to silence. Uncapped, the
+  model also pushed your voice down while it overlapped loud noise (typing, table knocks), which
+  sounded like the voice cutting out. With "Only my voice" on, the leftover noise is removed too.
+- macOS Mic Mode "Voice Isolation" stacks Apple's filter in front of this one and can cut your voice
+  during noise. The menu warns when it is on; set Mic Mode to Standard (Control Center, while the
+  mic is in use).
+- Your voice sample depends on the mic it was recorded with. After switching mic (for example to
+  AirPods) or Mic Mode, retrain if "Only my voice" starts cutting your words.
 - "Only my voice" works at 16 kHz (the VoxLock model's rate), which is the same as most call apps send. Noise removal alone keeps the full 48 kHz band.
 - If you and someone else talk at exactly the same time, some of their voice can leak through.
 - The driver and app are ad-hoc signed for your own Mac. To share the app with others you would need an Apple Developer ID and notarization.

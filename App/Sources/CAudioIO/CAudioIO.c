@@ -190,6 +190,8 @@ void vi_io_reset(vi_io *io)
     io->output_peak = 0;
     io->underruns = 0;
     io->overflows = 0;
+    io->discards = 0;
+    io->input_frames = 0;
     io->primed = false;
 }
 
@@ -235,6 +237,43 @@ static float block_peak(const float *x, size_t n)
     return m;
 }
 
+size_t vi_io_pull_output(vi_io *io, float *dst, size_t frames)
+{
+    size_t avail = vi_ring_available(io->out_ring);
+    // Swift changes the pacing while this runs: read each field exactly once,
+    // so the check and the arithmetic below use the same values.
+    const size_t max_samples = __atomic_load_n(&io->max_samples, __ATOMIC_RELAXED);
+    const size_t target = __atomic_load_n(&io->target_samples, __ATOMIC_RELAXED);
+    const size_t prime = __atomic_load_n(&io->prime_samples, __ATOMIC_RELAXED);
+
+    // Keep latency bounded when the mic clock runs a bit faster than ours.
+    if (avail > max_samples && avail > target) {
+        vi_ring_discard(io->out_ring, avail - target);
+        avail = target;
+        __atomic_add_fetch(&io->discards, 1, __ATOMIC_RELAXED);
+    }
+
+    if (!io->primed && avail >= prime) {
+        io->primed = true;
+    }
+
+    size_t got = 0;
+    if (io->primed) {
+        got = vi_ring_read(io->out_ring, dst, frames);
+        if (got < frames) {
+            // Ran dry: play silence and wait for a fresh cushion.
+            io->primed = false;
+            __atomic_add_fetch(&io->underruns, 1, __ATOMIC_RELAXED);
+        }
+    }
+    if (got < frames) {
+        memset(dst + got, 0, (frames - got) * sizeof(float));
+    }
+
+    raise_peak(&io->output_peak, block_peak(dst, frames));
+    return got;
+}
+
 #ifdef __APPLE__
 
 static OSStatus vi_input_render(void *inRefCon,
@@ -262,6 +301,7 @@ static OSStatus vi_input_render(void *inRefCon,
     }
 
     raise_peak(&io->input_peak, block_peak(io->scratch, inNumberFrames));
+    __atomic_add_fetch(&io->input_frames, inNumberFrames, __ATOMIC_RELAXED);
 
     size_t written = vi_ring_write(io->in_ring, io->scratch, inNumberFrames);
     if (written < inNumberFrames) {
@@ -287,36 +327,10 @@ static OSStatus vi_output_render(void *inRefCon,
     }
 
     float *first = (float *)ioData->mBuffers[0].mData;
-    size_t frames = inNumberFrames;
-    size_t avail = vi_ring_available(io->out_ring);
-
-    // Keep latency bounded when the mic clock runs a bit faster than ours.
-    if (avail > io->max_samples) {
-        vi_ring_discard(io->out_ring, avail - io->target_samples);
-        avail = io->target_samples;
-    }
-
-    if (!io->primed && avail >= io->prime_samples) {
-        io->primed = true;
-    }
-
-    size_t got = 0;
-    if (io->primed) {
-        got = vi_ring_read(io->out_ring, first, frames);
-        if (got < frames) {
-            // Ran dry: play silence and wait for a fresh cushion.
-            io->primed = false;
-            __atomic_add_fetch(&io->underruns, 1, __ATOMIC_RELAXED);
-        }
-    }
-    if (got < frames) {
-        memset(first + got, 0, (frames - got) * sizeof(float));
-    }
-
-    raise_peak(&io->output_peak, block_peak(first, frames));
+    vi_io_pull_output(io, first, inNumberFrames);
 
     for (UInt32 b = 1; b < ioData->mNumberBuffers; b++) {
-        memcpy(ioData->mBuffers[b].mData, first, frames * sizeof(float));
+        memcpy(ioData->mBuffers[b].mData, first, inNumberFrames * sizeof(float));
     }
     return noErr;
 }

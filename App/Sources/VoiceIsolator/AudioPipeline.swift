@@ -87,6 +87,12 @@ final class AudioPipeline {
 
     var underruns: UInt32 { io.pointee.underruns }
 
+    /// Glitch counters for diagnostics: (underruns, input overflows, output
+    /// discards, mic frames received at the device rate).
+    var counters: (underruns: UInt32, overflows: UInt32, discards: UInt32, inputFrames: UInt64) {
+        (io.pointee.underruns, io.pointee.overflows, io.pointee.discards, io.pointee.input_frames)
+    }
+
     // MARK: - AUHAL setup
 
     private func newHALUnit() throws -> AudioUnit {

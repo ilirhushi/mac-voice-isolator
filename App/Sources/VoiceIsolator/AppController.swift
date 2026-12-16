@@ -3,6 +3,7 @@ import AVFoundation
 import Combine
 import CoreAudio
 import Foundation
+import os
 import ServiceManagement
 import SwiftUI
 
@@ -28,6 +29,8 @@ final class AppController: ObservableObject {
     @Published private(set) var outputLevel: Float = 0
     @Published private(set) var cpuLoad: Double = 0
     @Published private(set) var hasVoiceSample = false
+    /// "Only my voice" was paused because this Mac can't run it in real time.
+    @Published private(set) var voicePaused = false
     /// True while no call app is using the virtual mic: the real mic is closed.
     @Published private(set) var isIdle = false
 
@@ -35,6 +38,13 @@ final class AppController: ObservableObject {
     @Published private(set) var isRecording = false
     @Published private(set) var recordProgress: Double = 0
     @Published var enrollMessage: String?
+    /// The last recording was saved; the training window shows a clear "done".
+    @Published private(set) var enrollSucceeded = false
+    /// macOS Mic Mode "Voice Isolation" is on for this app. Apple's suppressor
+    /// then runs before ours on the mic signal and can cut the voice during
+    /// noise, and it hides what our own settings do.
+    @Published private(set) var systemVoiceIsolationOn = false
+    private var lastMicModeCheck = Date.distantPast
 
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled {
         didSet { setLaunchAtLogin(launchAtLogin) }
@@ -47,6 +57,10 @@ final class AppController: ObservableObject {
     private var voiceSample: [Float]?
     private var watcher: AudioDeviceWatcher?
     private var meterTimer: Timer?
+    private static let audioLog = Logger(subsystem: "agency.prompt-digital.VoiceIsolator", category: "audio")
+    private var lastCounters: (underruns: UInt32, overflows: UInt32, discards: UInt32, inputFrames: UInt64)?
+    private var lastBacklogDrops = 0
+    private var lastCounterTime = Date()
     private var restartWork: DispatchWorkItem?
     private var usageWatcher: VirtualMicUsageWatcher?
     private var usageWatcherDevice: AudioDeviceID = 0
@@ -58,6 +72,11 @@ final class AppController: ObservableObject {
         if errorText != nil || !driverInstalled { return "exclamationmark.triangle" }
         if isIdle { return "waveform.circle" }
         return onlyMyVoice && hasVoiceSample ? "person.wave.2.fill" : "waveform.circle.fill"
+    }
+
+    /// Orange menu bar icon while "Only my voice" is paused; the panel says why.
+    var menuBarIconIsWarning: Bool {
+        isEnabled && voicePaused && onlyMyVoice && !isIdle
     }
 
     init() {
@@ -213,11 +232,17 @@ final class AppController: ObservableObject {
             inputLevel = 0
             outputLevel = 0
             cpuLoad = 0
+            voicePaused = false
         }
     }
 
     func enrollmentWindowOpened() {
         enrollmentWindowOpen = true
+        if !isRecording {
+            // A message from an earlier session would read as this one's result.
+            enrollMessage = nil
+            enrollSucceeded = false
+        }
         usageChanged()
     }
 
@@ -227,16 +252,65 @@ final class AppController: ObservableObject {
         usageChanged()
     }
 
+    /// Once a second while audio runs: mic frames per second and the glitch
+    /// counters. Logged as a notice when one moved, else at debug level:
+    /// `/usr/bin/log stream --level debug --predicate 'category == "audio"'`.
+    private func logGlitches() {
+        guard pipeline.processor != nil else { lastCounters = nil; return }
+        let now = Date()
+        guard now.timeIntervalSince(lastCounterTime) >= 1 else { return }
+        let c = pipeline.counters
+        let drops = pipeline.processor?.currentStats().backlogDrops ?? 0
+        if let last = lastCounters, c.inputFrames >= last.inputFrames, c.underruns >= last.underruns,
+           c.overflows >= last.overflows, c.discards >= last.discards, drops >= lastBacklogDrops {
+            let dt = now.timeIntervalSince(lastCounterTime)
+            let rate = Double(c.inputFrames &- last.inputFrames) / dt
+            let du = c.underruns &- last.underruns, dov = c.overflows &- last.overflows
+            let dd = c.discards &- last.discards, db = drops - lastBacklogDrops
+            let line = "mic \(Int(rate))/s underruns +\(du) overflows +\(dov) discards +\(dd) backlogDrops +\(db)"
+            if du + dov + dd > 0 || db > 0 {
+                Self.audioLog.notice("GLITCH \(line, privacy: .public)")
+            } else {
+                Self.audioLog.debug("\(line, privacy: .public)")
+            }
+        }
+        lastCounters = c
+        lastBacklogDrops = drops
+        lastCounterTime = now
+    }
+
+    /// Once a second while the mic is open (the mode only applies then).
+    private func checkMicMode() {
+        guard pipeline.processor != nil else {
+            if systemVoiceIsolationOn { systemVoiceIsolationOn = false }
+            return
+        }
+        let now = Date()
+        guard now.timeIntervalSince(lastMicModeCheck) >= 1 else { return }
+        lastMicModeCheck = now
+        let on = AVCaptureDevice.activeMicrophoneMode == .voiceIsolation
+        if on != systemVoiceIsolationOn { systemVoiceIsolationOn = on }
+    }
+
+    func openMicModePicker() {
+        AVCaptureDevice.showSystemUserInterface(.microphoneModes)
+    }
+
     private func tickMeters() {
         let levels = pipeline.takeLevels()
         // Smooth falloff for the meters.
         inputLevel = max(levels.input, inputLevel * 0.8)
         outputLevel = max(levels.output, outputLevel * 0.8)
+        logGlitches()
+        checkMicMode()
         if let stats = pipeline.processor?.currentStats() {
             cpuLoad = stats.load
+            if voicePaused != stats.voiceFallback { voicePaused = stats.voiceFallback }
             if let modelError = stats.modelError, errorText == nil {
                 errorText = modelError
             }
+        } else if voicePaused {
+            voicePaused = false
         }
     }
 
@@ -250,6 +324,7 @@ final class AppController: ObservableObject {
         isRecording = true
         recordProgress = 0
         enrollMessage = nil
+        enrollSucceeded = false
         processor.capture(seconds: Self.enrollSeconds) { [weak self] progress in
             Task { @MainActor in self?.recordProgress = progress }
         } completion: { [weak self] samples in
@@ -264,6 +339,8 @@ final class AppController: ObservableObject {
     }
 
     private func finishEnrollment(_ samples: [Float]) {
+        // Cancelled (or the window closed) while the result was on its way.
+        guard isRecording else { return }
         isRecording = false
         let rms = sqrt(samples.reduce(0) { $0 + $1 * $1 } / Float(max(1, samples.count)))
         guard rms > 0.005 else {
@@ -276,7 +353,8 @@ final class AppController: ObservableObject {
             hasVoiceSample = true
             pipeline.processor?.update(voiceSample: samples)
             onlyMyVoice = true
-            enrollMessage = "Done. \"Only my voice\" is now on."
+            enrollSucceeded = true
+            enrollMessage = "Saved. \"Only my voice\" now uses this recording."
         } catch {
             enrollMessage = "Couldn't save the voice sample: \(error.localizedDescription)"
         }

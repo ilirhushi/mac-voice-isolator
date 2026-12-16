@@ -10,9 +10,38 @@ struct VoiceIsolatorApp: App {
             MenuView()
                 .environmentObject(controller)
         } label: {
-            Image(systemName: controller.menuBarIcon)
+            MenuBarIcon(symbol: controller.menuBarIcon, warning: controller.menuBarIconIsWarning)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+/// Menu bar icons are template images (drawn in the menu bar's own color), so
+/// a colored warning icon has to be a non-template image.
+struct MenuBarIcon: View {
+    let symbol: String
+    let warning: Bool
+
+    var body: some View {
+        if warning, let image = Self.orange(symbol) {
+            Image(nsImage: image)
+        } else {
+            Image(systemName: symbol)
+        }
+    }
+
+    // The label is re-evaluated often (level meters), so build each image once.
+    private static var cache: [String: NSImage] = [:]
+
+    private static func orange(_ symbol: String) -> NSImage? {
+        if let cached = cache[symbol] { return cached }
+        let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+            .applying(.init(paletteColors: [.systemOrange]))
+        guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Only my voice paused")?
+            .withSymbolConfiguration(config) else { return nil }
+        image.isTemplate = false
+        cache[symbol] = image
+        return image
     }
 }
 
@@ -41,6 +70,10 @@ enum EnrollmentWindow {
         controller.enrollmentWindowOpened()
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
+    }
+
+    static func close() {
+        window?.close()
     }
 }
 
@@ -83,6 +116,19 @@ struct MenuView: View {
 
             status
 
+            if c.systemVoiceIsolationOn && c.isEnabled {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("macOS Voice Isolation is on for this app", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange).font(.callout)
+                    Text("It filters your mic before Mac Voice Isolator does and can cut your voice "
+                         + "during noise. Set Mic Mode to Standard.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Change Mic Mode...") { c.openMicModePicker() }
+                        .buttonStyle(.link)
+                }
+            }
+
             Divider()
 
             Picker("Microphone", selection: $c.selectedInputUID) {
@@ -99,11 +145,17 @@ struct MenuView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("Only my voice", isOn: $c.onlyMyVoice)
                     .disabled(!c.isEnabled || !c.hasVoiceSample)
-                Text(c.hasVoiceSample
-                     ? "Mutes other people talking near you."
-                     : "Train your voice first so the app knows who to keep.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if c.isEnabled && c.voicePaused && c.onlyMyVoice {
+                    Text("Paused: your Mac is too busy. Toggle to retry.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text(c.hasVoiceSample
+                         ? "Mutes other people talking near you."
+                         : "Train your voice first so the app knows who to keep.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Button(c.hasVoiceSample ? "Retrain my voice..." : "Train my voice...") {
                     EnrollmentWindow.show(controller: c)
                 }
@@ -265,28 +317,46 @@ struct EnrollmentView: View {
 
             if c.isRecording {
                 ProgressView(value: c.recordProgress) {
-                    Text("Recording... keep talking")
+                    Text("Recording... keep talking, \(secondsLeft) s left")
                 }
-            }
-
-            if let message = c.enrollMessage {
-                Text(message).font(.callout)
+            } else if c.enrollSucceeded {
+                Label(c.enrollMessage ?? "Saved.", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green).font(.callout)
+            } else if let message = c.enrollMessage {
+                Label(message, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange).font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("Click \(startLabel), then read the text above until the bar is full.")
+                    .font(.callout)
             }
 
             HStack {
-                if c.hasVoiceSample && !c.isRecording {
+                if c.hasVoiceSample && !c.isRecording && !c.enrollSucceeded {
                     Button("Delete my voice sample", role: .destructive) { c.deleteVoiceSample() }
                 }
                 Spacer()
                 if c.isRecording {
                     Button("Cancel") { c.cancelEnrollment() }
+                } else if c.enrollSucceeded {
+                    Button("Record again") { c.startEnrollment() }
+                    Button("Done") { EnrollmentWindow.close() }
+                        .keyboardShortcut(.defaultAction)
                 } else {
-                    Button(c.hasVoiceSample ? "Record again" : "Start recording") { c.startEnrollment() }
+                    Button(startLabel) { c.startEnrollment() }
                         .keyboardShortcut(.defaultAction)
                 }
             }
         }
         .padding(24)
         .frame(width: 460)
+    }
+
+    private var startLabel: String {
+        c.hasVoiceSample ? "Record again" : "Start recording"
+    }
+
+    private var secondsLeft: Int {
+        Int((AppController.enrollSeconds * (1 - c.recordProgress)).rounded(.up))
     }
 }

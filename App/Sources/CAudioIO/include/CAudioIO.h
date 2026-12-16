@@ -69,6 +69,8 @@ typedef struct vi_io {
     float output_peak;
     uint32_t underruns;
     uint32_t overflows;
+    uint32_t discards;      // output backlog trims (latency cap)
+    uint64_t input_frames;  // mic frames received, at the device rate
     bool primed;
 } vi_io;
 
@@ -81,6 +83,13 @@ void vi_io_reset(vi_io *io);
 /// Blocks the processing thread until the mic delivered audio or the timeout
 /// passed. Returns true if woken by audio.
 bool vi_io_wait(vi_io *io, uint32_t timeout_ms);
+
+/// Fills `dst` with the next `frames` processed samples for the virtual mic,
+/// with the priming and latency cap the output callback uses. Plays silence
+/// (and counts an underrun) when the processed audio ran dry. Returns how many
+/// real samples were delivered. Called by the output callback; public so the
+/// behaviour can be tested without CoreAudio.
+size_t vi_io_pull_output(vi_io *io, float *dst, size_t frames);
 
 /// Reads and clears a peak value (for level meters).
 float vi_io_take_input_peak(vi_io *io);

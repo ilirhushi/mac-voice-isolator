@@ -31,12 +31,17 @@ final class StreamingDenoiser {
         modelSampleRate = Int(SherpaOnnxOnlineSpeechDenoiserGetSampleRate(h))
     }
 
-    static func noiseSuppressor(model: URL, attenuationLimitDB: Float = 0) -> StreamingDenoiser? {
+    /// DPDFNet's streaming output lags its input by exactly this many samples
+    /// (40 ms at 48 kHz), whatever the chunk size. Measured; a test guards it.
+    static let noiseModelDelaySamples = 1920
+
+    /// Note: sherpa-onnx's `dpdfnet.attenuation_limit_db` only works offline;
+    /// the streaming denoiser ignores it. Use `DelayedDryMix` instead.
+    static func noiseSuppressor(model: URL) -> StreamingDenoiser? {
         StreamingDenoiser { config, owned in
             let p = strdup(model.path)!
             owned.append(p)
             config.model.dpdfnet.model = UnsafePointer(p)
-            config.model.dpdfnet.attenuation_limit_db = attenuationLimitDB
         }
     }
 
@@ -79,6 +84,44 @@ final class StreamingDenoiser {
 
     func reset() {
         SherpaOnnxOnlineSpeechDenoiserReset(handle)
+    }
+}
+
+/// Mixes the unprocessed signal back in under a streaming model's output, at
+/// `gain`, delayed to line up sample-exactly with what the model returns. Push
+/// exactly what is fed to the model and mix exactly what comes out. Aligned,
+/// this caps how far the model can pull anything down at 20*log10(gain) dB.
+struct DelayedDryMix {
+    let gain: Float
+    let delay: Int
+    private var dry: [Float]
+    private var head = 0
+
+    init(gain: Float, delay: Int) {
+        self.gain = gain
+        self.delay = delay
+        dry = [Float](repeating: 0, count: delay)
+    }
+
+    mutating func push(_ samples: [Float]) {
+        dry.append(contentsOf: samples)
+    }
+
+    mutating func mix(_ wet: [Float]) -> [Float] {
+        let n = min(wet.count, dry.count - head)
+        var out = wet
+        for i in 0..<n { out[i] += gain * dry[head + i] }
+        head += n
+        if head >= 48000 {
+            dry.removeFirst(head)
+            head = 0
+        }
+        return out
+    }
+
+    mutating func reset() {
+        dry = [Float](repeating: 0, count: delay)
+        head = 0
     }
 }
 
