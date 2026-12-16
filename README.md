@@ -81,6 +81,16 @@ The power switch at the top turns processing off; the virtual mic then passes yo
 
 ## Limits
 
+- While you talk, noise removal can't push your voice more than 20 dB down, so a knock or keystroke
+  mid-word doesn't cut it out; noise under your voice is turned down by at least that much. In
+  pauses and with nobody talking, noise is removed completely.
+- macOS Mic Mode "Voice Isolation" stacks Apple's filter in front of this one and can cut your voice
+  during noise. The menu warns when it is on; set Mic Mode to Standard (Control Center, while the
+  mic is in use).
+- "Only my voice" loads its model when the app starts and keeps it in memory, so calls start in
+  voice mode right away. If your Mac falls behind, it pauses and retries by itself after 30 s.
+- Your voice sample depends on the mic it was recorded with. After switching mic (for example to
+  AirPods) or Mic Mode, retrain if "Only my voice" starts cutting your words.
 - "Only my voice" works at 16 kHz (the VoxLock model's rate), which is the same as most call apps send. Noise removal alone keeps the full 48 kHz band.
 - If you and someone else talk at exactly the same time, some of their voice can leak through.
 - The driver and app are ad-hoc signed for your own Mac. To share the app with others you would need an Apple Developer ID and notarization.
