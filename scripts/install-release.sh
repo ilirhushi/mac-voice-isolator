@@ -30,3 +30,7 @@ open "/Applications/$APP"
 echo
 echo "Done. Click the waveform icon in the menu bar, train your voice,"
 echo "then pick \"Voice Isolator Microphone\" as the mic in your call app."
+echo
+echo "To uninstall later (app, virtual mic driver and voice sample), run:"
+echo "  \"$PWD/uninstall.sh\""
+echo "Keep this folder for that, or download the release zip again."
